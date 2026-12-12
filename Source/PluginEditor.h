@@ -1,7 +1,7 @@
 #pragma once
 
 #include "PluginProcessor.h"
-#include "ui/Components.h"
+#include "ui/Rack.h"
 
 namespace golum::ui
 {
@@ -14,11 +14,11 @@ public:
 
 private:
     void timerCallback() override { repaint(); }
+    int findOrbitSlot() const;
+    float slotValue (int slot, int k) const;
+
     GolumProcessor& proc;
-    std::atomic<float>* sides;
-    std::atomic<float>* teeth;
-    std::atomic<float>* rot;
-    float gainFollower = 1.0f;
+    float gainFollower = 1.0f, spinAngle = 0.0f;
 };
 
 class Header final : public juce::Component, private juce::Timer
@@ -52,7 +52,8 @@ private:
     Header header;
     OrbitScope scope;
     PinField pins;
-    juce::OwnedArray<Module> row1, row2;
+    Rack rack;
+    juce::OwnedArray<Module> row2;
     juce::MidiKeyboardComponent keyboard;
 };
 } // namespace golum::ui

@@ -9,6 +9,7 @@ struct Preset
 {
     juce::String name;
     std::vector<std::pair<juce::String, float>> values;   // parameter id -> real (denormalised) value
+    juce::String pack = "FACTORY";
 };
 
 const std::vector<Preset>& factoryPresets();

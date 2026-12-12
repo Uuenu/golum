@@ -9,25 +9,37 @@ namespace
     float midiToHz (float semis) noexcept { return 440.0f * std::exp2 ((semis - 69.0f) / 12.0f); }
 }
 
+void SynthEngine::SlotState::resetState (int slotIndex)
+{
+    osc.reset (0.13 * slotIndex);
+    swarmUp.reset (0.37 + 0.11 * slotIndex);
+    swarmDown.reset (0.71 + 0.07 * slotIndex);
+    for (auto& f : filter) f.reset();
+    for (auto& b : body) b.reset();
+    noiseLp = {}; toneLp = {}; combDamp = {};
+    for (auto& c : comb) std::fill (c.begin(), c.end(), 0.0f);
+    combWrite = 0;
+}
+
 SynthEngine::SynthEngine (AudioProcessorValueTreeState& apvts) : state (apvts)
 {
     const char* ids[Snapshot::count] = {
-        id::A_SIDES, id::A_TEETH, id::A_ROT, id::A_OCT, id::A_TUNE, id::A_FM, id::A_LEVEL,
-        id::B_SIDES, id::B_TEETH, id::B_ROT, id::B_OCT, id::B_TUNE, id::B_LEVEL,
-        id::NOISE_LEVEL, id::NOISE_COLOR,
-        id::FLT_CUTOFF, id::FLT_RESO, id::FLT_MORPH, id::FLT_DRIVE, id::FLT_KEY,
-        id::BODY_MIX, id::BODY_MATERIAL, id::BODY_DECAY, id::BODY_BRIGHT,
-        id::FOLD_AMT, id::FOLD_SYM,
         id::ENV1_A, id::ENV1_D, id::ENV1_S, id::ENV1_R, id::ENV2_A, id::ENV2_D, id::ENV2_S, id::ENV2_R,
         id::LFO1_RATE, id::LFO1_SHAPE, id::LFO2_RATE, id::LFO2_SHAPE,
         id::CHAOS_RATE, id::CHAOS_TURB,
         id::DLY_TIME, id::DLY_FB, id::DLY_MIX, id::SPREAD,
-        id::GLIDE, id::VOLUME
+        id::GLIDE, id::VOLUME, id::MODE
     };
     for (int i = 0; i < Snapshot::count; ++i)
     {
         rawParams[(size_t) i] = state.getRawParameterValue (ids[i]);
         jassert (rawParams[(size_t) i] != nullptr);
+    }
+    for (int slot = 0; slot < numSlots; ++slot)
+    {
+        rawSlotType[(size_t) slot] = state.getRawParameterValue (slotTypeId (slot));
+        for (int k = 0; k < paramsPerSlot; ++k)
+            rawSlotParams[(size_t) slot][(size_t) k] = state.getRawParameterValue (slotParamId (slot, k));
     }
     for (int s = 0; s < numSources; ++s)
         for (int d = 0; d < numDests; ++d)
@@ -49,6 +61,12 @@ void SynthEngine::prepare (double sampleRate, int maxBlockSize)
     for (auto& line : delayLine)
         line.assign ((size_t) (sampleRate * 2.0) + 4, 0.0f);
 
+    const size_t combSize = (size_t) (osRate / 16.0) + 8;     // down to ~16 Hz
+    for (auto& v : voices)
+        for (auto& s : v.slots)
+            for (auto& c : s.comb)
+                c.assign (combSize, 0.0f);
+
     reset();
 }
 
@@ -57,10 +75,10 @@ void SynthEngine::reset()
     for (auto& v : voices)
     {
         v.env1.kill(); v.env2.kill();
-        for (auto& f : v.filter) f.reset();
-        for (auto& b : v.body) b.reset();
+        for (int i = 0; i < numSlots; ++i) v.slots[(size_t) i].resetState (i);
         v.note = -1; v.gate = false; v.sustained = false;
     }
+    numHeld = 0;
     for (auto& d : dc) d.reset();
     for (auto& line : delayLine) std::fill (line.begin(), line.end(), 0.0f);
     delayDamp = {};
@@ -78,6 +96,12 @@ void SynthEngine::readParameters (Snapshot& t) const
 {
     for (size_t i = 0; i < (size_t) Snapshot::count; ++i)
         t.v[i] = rawParams[i]->load (std::memory_order_relaxed);
+    for (size_t s = 0; s < (size_t) numSlots; ++s)
+    {
+        t.slotType[s] = jlimit (0, numSlotTypes - 1, (int) std::round (rawSlotType[s]->load (std::memory_order_relaxed)));
+        for (size_t k = 0; k < (size_t) paramsPerSlot; ++k)
+            t.slotNorm[s][k] = rawSlotParams[s][k]->load (std::memory_order_relaxed);
+    }
     for (size_t i = 0; i < t.matrix.size(); ++i)
         t.matrix[i] = rawMatrix[i]->load (std::memory_order_relaxed);
 }
@@ -113,6 +137,29 @@ void SynthEngine::noteOn (int note, float velocity)
     for (auto& v : voices)
         if (v.isActive() && v.age >= newest) { newest = v.age; glideFrom = v.pitch; }
 
+    if (isMono())
+    {
+        // note stack, newest last
+        for (int i = 0; i < numHeld; ++i)
+            if (heldNotes[(size_t) i] == note) { std::copy (heldNotes.begin() + i + 1, heldNotes.begin() + numHeld, heldNotes.begin() + i); --numHeld; break; }
+        if (numHeld == (int) heldNotes.size()) { std::copy (heldNotes.begin() + 1, heldNotes.end(), heldNotes.begin()); --numHeld; }
+        heldNotes[(size_t) numHeld++] = note;
+
+        auto& v = voices[0];
+        for (size_t i = 1; i < voices.size(); ++i)
+            if (voices[i].gate) { voices[i].gate = false; voices[i].env1.noteOff(); voices[i].env2.noteOff(); }
+
+        if (v.gate && v.isActive())          // legato: glide, keep envelopes running
+        {
+            v.note = note;
+            v.sustained = false;
+            if (smooth[Snapshot::glide] <= 0.001f) v.pitch = (float) note;
+            return;
+        }
+        startVoice (v, note, velocity, v.isActive() ? v.pitch : glideFrom);
+        return;
+    }
+
     Voice* chosen = nullptr;
     for (auto& v : voices)                                   // retrigger the same note
         if (v.isActive() && v.note == note) { chosen = &v; break; }
@@ -129,7 +176,11 @@ void SynthEngine::noteOn (int note, float velocity)
         }
     }
 
-    auto& v = *chosen;
+    startVoice (*chosen, note, velocity, glideFrom);
+}
+
+void SynthEngine::startVoice (Voice& v, int note, float velocity, float glideFrom)
+{
     const bool wasActive = v.isActive();
     v.note = note;
     v.velocity = velocity;
@@ -140,10 +191,8 @@ void SynthEngine::noteOn (int note, float velocity)
     v.pitch = smooth[Snapshot::glide] > 0.001f ? glideFrom : (float) note;
     if (! wasActive)
     {
-        v.oscA.reset (0.0);
-        v.oscB.reset (0.25);
-        for (auto& f : v.filter) f.reset();
-        for (auto& b : v.body) b.reset();
+        for (int i = 0; i < numSlots; ++i)
+            v.slots[(size_t) i].resetState (i);
         v.gainSmoothed = 0.0f;
     }
     v.env1.noteOn();
@@ -152,6 +201,19 @@ void SynthEngine::noteOn (int note, float velocity)
 
 void SynthEngine::noteOff (int note)
 {
+    if (isMono() && numHeld > 0)
+    {
+        for (int i = 0; i < numHeld; ++i)
+            if (heldNotes[(size_t) i] == note) { std::copy (heldNotes.begin() + i + 1, heldNotes.begin() + numHeld, heldNotes.begin() + i); --numHeld; break; }
+        auto& v = voices[0];
+        if (v.gate && v.note == note && numHeld > 0)
+        {
+            v.note = heldNotes[(size_t) numHeld - 1];         // fall back to the previous held note
+            if (smooth[Snapshot::glide] <= 0.001f) v.pitch = (float) v.note;
+            return;
+        }
+    }
+
     for (auto& v : voices)
         if (v.note == note && v.gate)
         {
@@ -219,14 +281,26 @@ void SynthEngine::renderOversampled (float* left, float* right, int numSamples)
         const int n = std::min (controlBlock, numSamples - start);
         const float dt = (float) n / (float) osRate;
 
-        // Smooth parameters toward their targets (discrete ones jump).
+        // Smooth continuous parameters; discrete ones (and slots that just changed type) jump.
         const float k = 1.0f - std::exp (-dt / 0.015f);
         for (size_t i = 0; i < (size_t) Snapshot::count; ++i)
             smooth.v[i] += (target.v[i] - smooth.v[i]) * k;
-        smooth.v[Snapshot::aOct] = target.v[Snapshot::aOct];
-        smooth.v[Snapshot::bOct] = target.v[Snapshot::bOct];
-        smooth.v[Snapshot::lfo1Shape] = target.v[Snapshot::lfo1Shape];
-        smooth.v[Snapshot::lfo2Shape] = target.v[Snapshot::lfo2Shape];
+        for (auto i : { Snapshot::lfo1Shape, Snapshot::lfo2Shape, Snapshot::mode })
+            smooth.v[(size_t) i] = target.v[(size_t) i];
+        for (size_t s = 0; s < (size_t) numSlots; ++s)
+        {
+            const bool changed = smooth.slotType[s] != target.slotType[s];
+            smooth.slotType[s] = target.slotType[s];
+            const auto& spec = typeSpec (smooth.slotType[s]);
+            for (size_t p = 0; p < (size_t) paramsPerSlot; ++p)
+            {
+                auto& value = smooth.slotNorm[s][p];
+                const bool stepped = p < (size_t) spec.numParams && spec.params[p].step > 0.0f;
+                value = (changed || stepped) ? target.slotNorm[s][p] : value + (target.slotNorm[s][p] - value) * k;
+                if (p < (size_t) spec.numParams)
+                    slotReal[s][p] = normToReal (spec.params[p], value);
+            }
+        }
         for (size_t i = 0; i < smooth.matrix.size(); ++i)
             smooth.matrix[i] += (target.matrix[i] - smooth.matrix[i]) * k;
 
@@ -240,7 +314,10 @@ void SynthEngine::renderOversampled (float* left, float* right, int numSamples)
         {
             auto& v = voices[vi];
             if (v.isActive())
-                renderVoiceBlock (v, left + start, right + start, n, globals);
+            {
+                configureVoice (v, dt, globals);
+                renderVoiceBlock (v, left + start, right + start, n);
+            }
             voiceLevels[vi].store (v.isActive() ? v.env1.value : 0.0f, std::memory_order_relaxed);
         }
     }
@@ -252,14 +329,12 @@ void SynthEngine::renderOversampled (float* left, float* right, int numSamples)
     }
 }
 
-void SynthEngine::renderVoiceBlock (Voice& v, float* left, float* right, int n, const std::array<float, numSources>& globals)
+void SynthEngine::configureVoice (Voice& v, float dt, const std::array<float, numSources>& globals)
 {
     using S = Snapshot;
-    const auto& p = smooth;
     const float fs = (float) osRate;
-    const float dt = (float) n / fs;
 
-    // ── Modulation sources & matrix ──────────────────────────────────────────
+    // ── Patch field ──────────────────────────────────────────────────────────
     std::array<float, numSources> src = globals;
     src[srcEnv2] = v.env2.value;
     src[srcVelo] = v.velocity;
@@ -271,120 +346,238 @@ void SynthEngine::renderVoiceBlock (Voice& v, float* left, float* right, int n, 
     {
         const float value = src[(size_t) s];
         if (value == 0.0f) continue;
-        const float* row = p.matrix.data() + s * numDests;
+        const float* row = smooth.matrix.data() + s * numDests;
         for (int d = 0; d < numDests; ++d)
             mod[(size_t) d] += value * row[d];
     }
 
     // ── Pitch & glide ────────────────────────────────────────────────────────
-    const float glide = p[S::glide];
+    const float glide = smooth[S::glide];
     if (glide > 0.001f)
         v.pitch += ((float) v.note - v.pitch) * (1.0f - std::exp (-dt / (glide * 0.35f)));
     else
         v.pitch = (float) v.note;
-
     const float basePitch = v.pitch + pitchBend;
-    const float pitchA = basePitch + 12.0f * p[S::aOct] + p[S::aTune] + 24.0f * mod[dstAPitch];
-    const float pitchB = basePitch + 12.0f * p[S::bOct] + p[S::bTune] + 24.0f * mod[dstBPitch];
-    const double incA  = (double) std::min (midiToHz (pitchA), fs * 0.45f) / (double) fs;
-    const double incB  = (double) std::min (midiToHz (pitchB), fs * 0.45f) / (double) fs;
+    const float pitchMod  = 24.0f * mod[dstPitch];
 
-    const float sidesA = dsp::clamp (p[S::aSides] + 6.0f * mod[dstASides], 2.5f, 12.0f);
-    const float sidesB = dsp::clamp (p[S::bSides] + 6.0f * mod[dstBSides], 2.5f, 12.0f);
-    const float rotA   = dsp::twoPi * (p[S::aRot] + mod[dstARot]);
-    const float rotB   = dsp::twoPi * p[S::bRot];
-    const float rcA = std::cos (rotA), rsA = std::sin (rotA);
-    const float rcB = std::cos (rotB), rsB = std::sin (rotB);
-    const float fm  = dsp::clamp (p[S::aFm] + mod[dstFm], 0.0f, 1.0f);
-    const float fmDepth = fm * fm * 4.0f;
-
-    const float levelA = p[S::aLevel], levelB = p[S::bLevel], noise = p[S::noiseLevel] * 0.7f;
-    const float color  = p[S::noiseColor];
-    const float spread = p[S::spread];
-
-    // ── Filter ───────────────────────────────────────────────────────────────
-    const float keyOct = p[S::keyTrack] * (basePitch - 60.0f) / 12.0f;
-    const float cutoff = p[S::cutoff] * std::exp2 (keyOct + 6.0f * mod[dstCutoff]);
-    const float reso   = dsp::clamp (p[S::reso] + mod[dstReso], 0.0f, 1.0f);
-    v.filter[0].set (cutoff, fs, reso);
-    v.filter[1].k = v.filter[0].k; v.filter[1].a1 = v.filter[0].a1; v.filter[1].a2 = v.filter[0].a2; v.filter[1].a3 = v.filter[0].a3;
-    const float morph = p[S::morph] * 2.0f;
-    const float drive = 1.0f + p[S::drive] * 6.0f;
-    const float driveComp = 1.0f / (1.0f + p[S::drive] * 1.5f);
-    const float bpGain = std::max (1.0f, v.filter[0].k);
-
-    // ── Body ─────────────────────────────────────────────────────────────────
-    const float bodyMix = dsp::clamp (p[S::bodyMix] + mod[dstBody], 0.0f, 1.0f);
-    if (bodyMix > 0.0005f)
+    // ── Slots ────────────────────────────────────────────────────────────────
+    for (int si = 0; si < numSlots; ++si)
     {
-        const float material = dsp::clamp (p[S::bodyMaterial] + mod[dstMaterial], 0.0f, 1.0f);
-        v.body[0].configure (midiToHz (basePitch), fs, material, p[S::bodyDecay], p[S::bodyBright]);
-        for (size_t m = 0; m < (size_t) dsp::ModalBody::numModes; ++m)
+        auto& st = v.slots[(size_t) si];
+        const int type = smooth.slotType[(size_t) si];
+        if (type != st.type) { st.resetState (si); st.type = type; }
+
+        const auto& spec = typeSpec (type);
+        std::array<float, paramsPerSlot> p = slotReal[(size_t) si];
+        for (int t = 0; t < 2; ++t)                       // apply this slot's two patch targets
+            if (spec.targetParam[(size_t) t] >= 0)
+            {
+                const auto& ps = spec.params[(size_t) spec.targetParam[(size_t) t]];
+                const float amount = mod[(size_t) slotDest (si, t)] * spec.targetScale[(size_t) t];
+                auto& value = p[(size_t) spec.targetParam[(size_t) t]];
+                if (ps.fmt == Fmt::hz) value *= std::exp2 (amount);   // cutoff: octaves
+                else                   value = dsp::clamp (value + amount, ps.min, ps.max);
+            }
+
+        switch ((SlotType) type)
         {
-            auto& a = v.body[0].modes[m];
-            auto& b = v.body[1].modes[m];
-            b.k = a.k; b.a1 = a.a1; b.a2 = a.a2; b.a3 = a.a3;
+            case SlotType::orbit:
+            {
+                const float pitch = basePitch + 12.0f * p[4] + p[5] + pitchMod;
+                st.inc   = (double) std::min (midiToHz (pitch), fs * 0.45f) / (double) fs;
+                st.sides = dsp::clamp (p[0], 2.5f, 12.0f);
+                st.teeth = p[1];
+                const float spinHz = (p[2] >= 0.0f ? 1.0f : -1.0f) * p[2] * p[2] * 12.0f;
+                st.spinPhase += (double) (spinHz * dt);
+                st.spinPhase -= std::floor (st.spinPhase);
+                const float rot = dsp::twoPi * (float) st.spinPhase;
+                st.rc = std::cos (rot); st.rs = std::sin (rot);
+                st.fmDepth = p[3] * p[3] * 4.0f;
+                st.level   = p[6];
+                st.swarm   = p[7] > 0.001f;
+                const float cents = 4.0f + 42.0f * p[7] * p[7];
+                st.upRatio   = std::exp2 ((double) cents / 1200.0);
+                st.downRatio = 1.0 / st.upRatio;
+                st.swarmSide = st.swarm ? std::min (1.0f, p[7] * 3.0f) : 0.0f;
+                st.swarmNorm = 1.0f / (1.0f + 0.9f * st.swarmSide);
+                break;
+            }
+            case SlotType::noise:
+                st.level = p[0] * 0.7f;
+                st.color = p[1];
+                break;
+            case SlotType::filter:
+            {
+                const float cutoff = p[0] * std::exp2 (p[4] * (basePitch - 60.0f) / 12.0f);
+                st.filter[0].set (cutoff, fs, p[1]);
+                auto& a = st.filter[0]; auto& b = st.filter[1];
+                b.k = a.k; b.a1 = a.a1; b.a2 = a.a2; b.a3 = a.a3;
+                st.morph = p[2] * 2.0f;
+                st.drive = 1.0f + p[3] * 6.0f;
+                st.driveComp = 1.0f / (1.0f + p[3] * 1.5f);
+                st.bpGain = std::max (1.0f, a.k);
+                break;
+            }
+            case SlotType::body:
+                st.mix = p[0];
+                if (st.mix > 0.0005f)
+                {
+                    st.body[0].configure (midiToHz (basePitch), fs, p[1], p[2], p[3]);
+                    for (size_t m = 0; m < (size_t) dsp::ModalBody::numModes; ++m)
+                    {
+                        auto& a = st.body[0].modes[m]; auto& b = st.body[1].modes[m];
+                        b.k = a.k; b.a1 = a.a1; b.a2 = a.a2; b.a3 = a.a3;
+                    }
+                    st.body[1].gains = st.body[0].gains;
+                    st.body[1].live  = st.body[0].live;
+                }
+                break;
+            case SlotType::fold:
+                st.foldGain = 1.0f + p[0] * 7.0f;
+                st.foldWet  = std::min (1.0f, p[0] * 4.0f);
+                st.foldBias = p[1] * dsp::pi * 0.5f;
+                break;
+            case SlotType::drive:
+                st.drvGain   = 1.0f + 29.0f * p[0] * p[0];
+                st.drvBias   = p[2] * 0.6f;
+                st.drvOffset = std::tanh (st.drvGain * st.drvBias);
+                st.tone      = p[1];
+                st.toneCoef  = 1.0f - std::exp (-dsp::twoPi * 1800.0f / fs);
+                st.drvMix    = p[3];
+                break;
+            case SlotType::comb:
+            {
+                const float f = midiToHz (basePitch + p[0]);
+                const float maxDelay = (float) st.comb[0].size() - 4.0f;
+                st.combDelay    = dsp::clamp (fs / std::max (1.0f, f), 2.0f, maxDelay);
+                st.combFb       = p[1] * 0.985f;
+                st.combDampCoef = 1.0f - 0.92f * p[2];
+                st.combNorm     = 1.0f - 0.85f * std::abs (st.combFb);
+                st.mix          = p[3];
+                break;
+            }
+            case SlotType::empty:
+            case SlotType::count:
+                break;
         }
-        v.body[1].gains = v.body[0].gains;
-        v.body[1].live  = v.body[0].live;
     }
 
-    // ── Fold ─────────────────────────────────────────────────────────────────
-    const float fold     = dsp::clamp (p[S::foldAmt] + mod[dstFold], 0.0f, 1.0f);
-    const float foldGain = 1.0f + fold * 7.0f;
-    const float foldWet  = std::min (1.0f, fold * 4.0f);
-    const float foldBias = p[S::foldSym] * dsp::pi * 0.5f;
+    v.env1.set (smooth[S::e1a], smooth[S::e1d], smooth[S::e1s], smooth[S::e1r], fs);
+    v.env2.set (smooth[S::e2a], smooth[S::e2d], smooth[S::e2s], smooth[S::e2r], fs);
+    v.gainTarget = 0.32f * dsp::clamp (1.0f + mod[dstLevel], 0.0f, 2.0f);   // LEVEL destination
+}
 
-    // ── Envelopes & level ────────────────────────────────────────────────────
-    v.env1.set (p[S::e1a], p[S::e1d], p[S::e1s], p[S::e1r], fs);
-    v.env2.set (p[S::e2a], p[S::e2d], p[S::e2s], p[S::e2r], fs);
-    const float gainTarget = 0.32f * dsp::clamp (1.0f + mod[dstLevel], 0.0f, 2.0f);
-    const float gainStep   = (gainTarget - v.gainSmoothed) / (float) n;
+void SynthEngine::renderVoiceBlock (Voice& v, float* left, float* right, int n)
+{
+    const float spread   = smooth[Snapshot::spread];
+    const float gainStep = (v.gainTarget - v.gainSmoothed) / (float) n;
 
     for (int i = 0; i < n; ++i)
     {
-        float bx, by, ax, ay;
-        v.oscB.tick (incB, sidesB, p[S::bTeeth], rcB, rsB, bx, by);
-        v.oscA.tick (incA * (1.0 + (double) (fmDepth * bx)), sidesA, p[S::aTeeth], rcA, rsA, ax, ay);
+        float sig[2] = { 0.0f, 0.0f };
+        float prevOrbit = 0.0f;
 
-        float in[2];
-        in[0] = levelA * ax + levelB * bx;
-        in[1] = levelA * dsp::lerp (ax, ay, spread) + levelB * dsp::lerp (bx, by, spread);
-
-        if (noise > 0.0f)
+        for (int si = 0; si < numSlots; ++si)
         {
-            const float wl = rng.nextBipolar();
-            const float wr = dsp::lerp (wl, rng.nextBipolar(), spread);
-            const float w[2] = { wl, wr };
-            for (int c = 0; c < 2; ++c)
+            auto& st = v.slots[(size_t) si];
+            switch ((SlotType) st.type)
             {
-                v.noiseLp[(size_t) c] += (w[c] - v.noiseLp[(size_t) c]) * 0.06f;
-                const float lp = v.noiseLp[(size_t) c];
-                const float shaped = color < 0.0f ? dsp::lerp (w[c], lp * 3.0f, -color) : dsp::lerp (w[c], w[c] - lp, color);
-                in[c] += noise * shaped;
+                case SlotType::orbit:
+                {
+                    const double inc = st.inc * (1.0 + (double) (st.fmDepth * prevOrbit));
+                    float x, y;
+                    st.osc.tick (inc, st.sides, st.teeth, st.rc, st.rs, x, y);
+                    float l = x, r = dsp::lerp (x, y, spread);
+                    if (st.swarm)
+                    {
+                        float ux, uy, dx, dy;
+                        st.swarmUp.tick   (inc * st.upRatio,   st.sides, st.teeth, st.rc, st.rs, ux, uy);
+                        st.swarmDown.tick (inc * st.downRatio, st.sides, st.teeth, st.rc, st.rs, dx, dy);
+                        const float mid = 0.5f * (ux + dx);
+                        l = st.swarmNorm * (l + st.swarmSide * dsp::lerp (mid, ux, spread));
+                        r = st.swarmNorm * (r + st.swarmSide * dsp::lerp (mid, dy, spread));
+                    }
+                    sig[0] += st.level * l;
+                    sig[1] += st.level * r;
+                    prevOrbit = x;
+                    break;
+                }
+                case SlotType::noise:
+                {
+                    if (st.level <= 0.0f) break;
+                    const float wl = rng.nextBipolar();
+                    const float w[2] = { wl, dsp::lerp (wl, rng.nextBipolar(), spread) };
+                    for (int c = 0; c < 2; ++c)
+                    {
+                        auto& lp = st.noiseLp[(size_t) c];
+                        lp += (w[c] - lp) * 0.06f;
+                        const float shaped = st.color < 0.0f ? dsp::lerp (w[c], lp * 3.0f, -st.color) : dsp::lerp (w[c], w[c] - lp, st.color);
+                        sig[c] += st.level * shaped;
+                    }
+                    break;
+                }
+                case SlotType::filter:
+                    for (int c = 0; c < 2; ++c)
+                    {
+                        float lp, bp, hp;
+                        st.filter[(size_t) c].tick (dsp::fastTanh (sig[c] * st.drive) * st.driveComp, lp, bp, hp);
+                        bp *= st.bpGain;
+                        sig[c] = st.morph < 1.0f ? dsp::lerp (lp, bp, st.morph) : dsp::lerp (bp, hp, st.morph - 1.0f);
+                    }
+                    break;
+                case SlotType::body:
+                    if (st.mix > 0.0005f)
+                        for (int c = 0; c < 2; ++c)
+                            sig[c] = dsp::lerp (sig[c], st.body[(size_t) c].tick (sig[c]), st.mix);
+                    break;
+                case SlotType::fold:
+                    if (st.foldWet > 0.0f)
+                        for (int c = 0; c < 2; ++c)
+                            sig[c] = dsp::lerp (sig[c], std::sin (sig[c] * st.foldGain * dsp::pi * 0.5f + st.foldBias), st.foldWet);
+                    break;
+                case SlotType::drive:
+                    for (int c = 0; c < 2; ++c)
+                    {
+                        float y = (dsp::fastTanh (st.drvGain * (sig[c] + st.drvBias)) - st.drvOffset) / (1.0f + 0.15f * std::sqrt (st.drvGain));
+                        auto& lp = st.toneLp[(size_t) c];
+                        lp += (y - lp) * st.toneCoef;
+                        y = st.tone < 0.0f ? dsp::lerp (y, lp, -st.tone) : dsp::lerp (y, y + (y - lp), st.tone);
+                        sig[c] = dsp::lerp (sig[c], y, st.drvMix);
+                    }
+                    break;
+                case SlotType::comb:
+                {
+                    const int size = (int) st.comb[0].size();
+                    float pos = (float) st.combWrite - st.combDelay;
+                    if (pos < 0.0f) pos += (float) size;
+                    const int i0 = (int) pos;
+                    const int i1 = i0 + 1 < size ? i0 + 1 : 0;
+                    const float frac = pos - (float) i0;
+                    for (int c = 0; c < 2; ++c)
+                    {
+                        auto& line = st.comb[(size_t) c];
+                        const float d = line[(size_t) i0] + (line[(size_t) i1] - line[(size_t) i0]) * frac;
+                        auto& damp = st.combDamp[(size_t) c];
+                        damp += (d - damp) * st.combDampCoef;
+                        const float w = sig[c] + st.combFb * damp;
+                        line[(size_t) st.combWrite] = dsp::fastTanh (w);
+                        sig[c] = dsp::lerp (sig[c], w * st.combNorm, st.mix);
+                    }
+                    st.combWrite = st.combWrite + 1 < size ? st.combWrite + 1 : 0;
+                    break;
+                }
+                case SlotType::empty:
+                case SlotType::count:
+                    break;
             }
         }
 
-        const float env  = v.env1.tick();
+        const float env = v.env1.tick();
         v.env2.tick();
         v.gainSmoothed += gainStep;
         const float gain = env * v.gainSmoothed;
-
-        for (int c = 0; c < 2; ++c)
-        {
-            float lp, bp, hp;
-            v.filter[(size_t) c].tick (dsp::fastTanh (in[c] * drive) * driveComp, lp, bp, hp);
-            bp *= bpGain;
-            float x = morph < 1.0f ? dsp::lerp (lp, bp, morph) : dsp::lerp (bp, hp, morph - 1.0f);
-
-            if (bodyMix > 0.0005f)
-                x = dsp::lerp (x, v.body[(size_t) c].tick (x), bodyMix);
-
-            if (foldWet > 0.0f)
-                x = dsp::lerp (x, std::sin (x * foldGain * dsp::pi * 0.5f + foldBias), foldWet);
-
-            (c == 0 ? left : right)[i] += x * gain;
-        }
+        left[i]  += sig[0] * gain;
+        right[i] += sig[1] * gain;
     }
 
     if (! v.env1.isActive())

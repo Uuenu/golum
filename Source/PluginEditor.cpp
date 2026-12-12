@@ -6,13 +6,29 @@ namespace golum::ui
 using namespace juce;
 
 // ── Orbit scope ──────────────────────────────────────────────────────────────
-OrbitScope::OrbitScope (GolumProcessor& p)
-    : proc (p),
-      sides (p.state.getRawParameterValue (id::A_SIDES)),
-      teeth (p.state.getRawParameterValue (id::A_TEETH)),
-      rot   (p.state.getRawParameterValue (id::A_ROT))
+OrbitScope::OrbitScope (GolumProcessor& p) : proc (p)
 {
     startTimerHz (40);
+}
+
+// The ORBIT shown: the first audible ORBIT slot, else the first ORBIT at all.
+int OrbitScope::findOrbitSlot() const
+{
+    int first = -1;
+    for (int slot = 0; slot < numSlots; ++slot)
+    {
+        const int type = (int) std::round (proc.state.getRawParameterValue (slotTypeId (slot))->load());
+        if (type != (int) SlotType::orbit) continue;
+        if (first < 0) first = slot;
+        if (slotValue (slot, 6) > 0.001f) return slot;
+    }
+    return first;
+}
+
+float OrbitScope::slotValue (int slot, int k) const
+{
+    const auto& spec = typeSpec ((int) SlotType::orbit);
+    return normToReal (spec.params[(size_t) k], proc.state.getRawParameterValue (slotParamId (slot, k))->load());
 }
 
 void OrbitScope::paint (Graphics& g)
@@ -28,7 +44,9 @@ void OrbitScope::paint (Graphics& g)
     g.setFont (font (11.0f, true));
     g.drawText ("14", header.reduced (8.0f, 0.0f), Justification::centredLeft);
     g.setFont (font (13.0f, true, 0.14f));
-    g.drawText ("ORBIT VIEW", header.reduced (36.0f, 0.0f), Justification::centredLeft);
+    const int orbitSlot = findOrbitSlot();
+    g.drawText (orbitSlot >= 0 ? String::fromUTF8 ("ORBIT VIEW  \xc2\xb7  SLOT ") + String (orbitSlot + 1) : String ("ORBIT VIEW"),
+                header.reduced (36.0f, 0.0f), Justification::centredLeft);
     drawIcon (g, Icon::ring, header.removeFromRight (22.0f).withSizeKeepingCentre (14.0f, 14.0f), paper);
 
     auto body = bounds.reduced (10.0f);
@@ -43,9 +61,14 @@ void OrbitScope::paint (Graphics& g)
     g.drawLine (c.x, plot.getY(), c.x, plot.getBottom(), 1.0f);
     g.drawEllipse (plot.withSizeKeepingCentre (radius * 2.0f, radius * 2.0f), 1.0f);
 
-    // ideal polygon of ORBIT A
+    const float n = orbitSlot >= 0 ? slotValue (orbitSlot, 0) : 12.0f;
+    const float t = orbitSlot >= 0 ? slotValue (orbitSlot, 1) : 0.0f;
+    const float spin = orbitSlot >= 0 ? slotValue (orbitSlot, 2) : 0.0f;
+    spinAngle += (spin >= 0 ? 1.0f : -1.0f) * spin * spin * 12.0f / 40.0f * MathConstants<float>::twoPi * 0.05f;
+
+    // ideal polygon of the shown ORBIT
     {
-        const float n = sides->load(), t = teeth->load(), a = rot->load() * MathConstants<float>::twoPi;
+        const float a = spinAngle;
         golum::dsp::OrbitOsc osc;
         Path shape;
         constexpr int steps = 360;
@@ -93,7 +116,6 @@ void OrbitScope::paint (Graphics& g)
 
     // typographic read-out
     auto info = body.reduced (14.0f, 0.0f).withSizeKeepingCentre (body.getWidth() - 28.0f, 162.0f);
-    const float n = sides->load();
     auto line = [&] (const String& label, const String& value)
     {
         auto r = info.removeFromTop (54.0f);
@@ -104,8 +126,8 @@ void OrbitScope::paint (Graphics& g)
         g.drawText (value, r, Justification::centredLeft);
     };
     line ("SIDES", n >= 11.95f ? String (CharPointer_UTF8 ("\xe2\x88\x9e")) : String (n, 2));
-    line ("TEETH", String (roundToInt (teeth->load() * 100.0f)));
-    line ("ROTATION", String (roundToInt (rot->load() * 360.0f)) + String (CharPointer_UTF8 ("\xc2\xb0")));
+    line ("TEETH", String (roundToInt (t * 100.0f)));
+    line ("SPIN", std::abs (spin) < 0.005f ? String ("0") : String (spin * spin * 12.0f * (spin < 0 ? -1.0f : 1.0f), 1));
 
     g.setColour (ink);
     g.drawRect (getLocalBounds(), 2);
@@ -143,7 +165,7 @@ void Header::paint (Graphics& g)
     g.setFont (font (11.0f, true, 0.18f));
     g.drawText ("ORBITAL MODULAR SYNTHESIS", Rectangle<float> (textX + 312.0f, r.getCentreY() - 16.0f, 300.0f, 16.0f), Justification::centredLeft);
     g.setColour (grey);
-    g.drawText (String::fromUTF8 ("VERSION 0.1  \xc2\xb7  8 VOICES"), Rectangle<float> (textX + 312.0f, r.getCentreY() + 1.0f, 300.0f, 16.0f).withTrimmedRight (0.0f),
+    g.drawText (String::fromUTF8 ("VERSION 0.2  \xc2\xb7  6-SLOT RACK  \xc2\xb7  8 VOICES"), Rectangle<float> (textX + 312.0f, r.getCentreY() + 1.0f, 300.0f, 16.0f).withTrimmedRight (0.0f),
                 Justification::centredLeft);
 
     // preset selector
@@ -165,6 +187,12 @@ void Header::paint (Graphics& g)
     const int program = proc.getCurrentProgram();
     g.setFont (font (10.0f, true, 0.12f));
     g.drawText (String (program + 1).paddedLeft ('0', 2), inner.reduced (10.0f, 0.0f), Justification::centredLeft);
+    if (isPositiveAndBelow (program, (int) golum::factoryPresets().size()))
+    {
+        g.setColour (grey);
+        g.drawText (golum::factoryPresets()[(size_t) program].pack, inner.reduced (10.0f, 0.0f), Justification::centredRight);
+        g.setColour (ink);
+    }
     g.setFont (font (17.0f, true, 0.12f));
     g.drawText (proc.getProgramName (program), inner, Justification::centred);
 
@@ -193,8 +221,17 @@ void Header::mouseDown (const MouseEvent& e)
     if (x > pa.getWidth() - 42)     { step (+1); return; }
 
     PopupMenu menu;
-    for (int i = 0; i < proc.getNumPrograms(); ++i)
+    String section;
+    const auto& presets = golum::factoryPresets();
+    for (int i = 0; i < (int) presets.size(); ++i)
+    {
+        if (presets[(size_t) i].pack != section)
+        {
+            section = presets[(size_t) i].pack;
+            menu.addSectionHeader (section);
+        }
         menu.addItem (i + 1, String (i + 1).paddedLeft ('0', 2) + "   " + proc.getProgramName (i), true, i == proc.getCurrentProgram());
+    }
     menu.showMenuAsync (PopupMenu::Options().withTargetComponent (this).withTargetScreenArea (localAreaToGlobal (pa)),
                         [safe = Component::SafePointer<Header> (this)] (int result)
                         {
@@ -231,27 +268,11 @@ void Header::timerCallback()
 
 // ── Canvas ───────────────────────────────────────────────────────────────────
 Canvas::Canvas (GolumProcessor& p)
-    : header (p), scope (p), pins (p.state),
+    : header (p), scope (p), pins (p.state), rack (p.state),
       keyboard (p.keyboardState, MidiKeyboardComponent::horizontalKeyboard)
 {
     auto& s = p.state;
     using C = Module::Control;
-
-    row1.add (new Module (s, "01", "ORBIT A", Icon::disc, 4,
-        { C { id::A_SIDES, "SIDES" }, C { id::A_TEETH, "TEETH" }, C { id::A_ROT, "ROTATE" }, C { id::A_FM, "FM \xe2\x86\x90 B" },
-          C { id::A_OCT, "OCTAVE" }, C { id::A_TUNE, "TUNE" }, C { id::A_LEVEL, "LEVEL" } }));
-    row1.add (new Module (s, "02", "ORBIT B", Icon::ring, 3,
-        { C { id::B_SIDES, "SIDES" }, C { id::B_TEETH, "TEETH" }, C { id::B_ROT, "ROTATE" },
-          C { id::B_OCT, "OCTAVE" }, C { id::B_TUNE, "TUNE" }, C { id::B_LEVEL, "LEVEL" } }));
-    row1.add (new Module (s, "03", "NOISE", Icon::grain, 1,
-        { C { id::NOISE_LEVEL, "LEVEL" }, C { id::NOISE_COLOR, "COLOR" } }));
-    row1.add (new Module (s, "04", "FILTER", Icon::square, 3,
-        { C { id::FLT_CUTOFF, "CUTOFF" }, C { id::FLT_RESO, "RESO" }, C { id::FLT_MORPH, "MORPH" },
-          C { id::FLT_DRIVE, "DRIVE" }, C { id::FLT_KEY, "KEY" } }));
-    row1.add (new Module (s, "05", "BODY", Icon::squareDisc, 2,
-        { C { id::BODY_MIX, "MIX" }, C { id::BODY_MATERIAL, "MATTER" }, C { id::BODY_DECAY, "DECAY" }, C { id::BODY_BRIGHT, "BRIGHT" } }));
-    row1.add (new Module (s, "06", "FOLD", Icon::triangle, 1,
-        { C { id::FOLD_AMT, "FOLD" }, C { id::FOLD_SYM, "SYMM" } }));
 
     row2.add (new Module (s, "07", "ENV AMP", Icon::ramp, 2,
         { C { id::ENV1_A, "ATTACK" }, C { id::ENV1_D, "DECAY" }, C { id::ENV1_S, "SUSTAIN" }, C { id::ENV1_R, "RELEASE" } }));
@@ -265,10 +286,10 @@ Canvas::Canvas (GolumProcessor& p)
         { C { id::CHAOS_RATE, "RATE" }, C { id::CHAOS_TURB, "TURB" } }));
     row2.add (new Module (s, "12", "SPACE", Icon::hollowSquare, 2,
         { C { id::DLY_TIME, "TIME" }, C { id::DLY_FB, "FEEDBK" }, C { id::DLY_MIX, "MIX" }, C { id::SPREAD, "SPREAD" } }));
-    row2.add (new Module (s, "13", "MASTER", Icon::bar, 1,
-        { C { id::GLIDE, "GLIDE" }, C { id::VOLUME, "VOLUME" } }));
+    row2.add (new Module (s, "13", "MASTER", Icon::bar, 2,
+        { C { id::GLIDE, "GLIDE" }, C { id::MODE, "MODE" }, C { id::VOLUME, "VOLUME" } }));
 
-    for (auto* m : row1) addAndMakeVisible (m);
+    addAndMakeVisible (rack);
     for (auto* m : row2) addAndMakeVisible (m);
     addAndMakeVisible (header);
     addAndMakeVisible (scope);
@@ -326,7 +347,7 @@ void Canvas::resized()
             x += w + (float) gap;
         }
     };
-    layoutRow (row1, row1Y);
+    rack.setBounds (margin, row1Y, leftW, rowH);
     layoutRow (row2, row2Y);
 
     scope.setBounds (rightX, row1Y, rightW, rowH);

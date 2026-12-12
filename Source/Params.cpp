@@ -30,6 +30,13 @@ namespace
     auto hertz()   { return withText ([] (float v, int) { return v < 1000.0f ? fmt (v, v < 10.0f ? 2 : 0, "Hz") : fmt (v / 1000.0f, 2, "kHz"); }); }
 }
 
+StringArray slotTypeNames()
+{
+    StringArray names;
+    for (const auto& t : slotTypes()) names.add (t.name);
+    return names;
+}
+
 AudioProcessorValueTreeState::ParameterLayout createLayout()
 {
     std::vector<std::unique_ptr<RangedAudioParameter>> p;
@@ -38,46 +45,20 @@ AudioProcessorValueTreeState::ParameterLayout createLayout()
         p.push_back (std::make_unique<APF> (ParameterID { pid, 1 }, name, range, def, attr));
     };
 
-    // ORBIT A / B — polygonal oscillators
-    auto sidesText = withText ([] (float v, int) { return v >= 11.95f ? String ("CIRCLE") : fmt (v, 2); });
-    auto semis     = withText ([] (float v, int) { return (v > 0 ? "+" : "") + fmt (v, 2, "st"); });
-    auto turns     = withText ([] (float v, int) { return String (roundToInt (v * 360.0f)) + String::fromUTF8 ("\xc2\xb0"); });
-
-    add (id::A_SIDES, "A Sides", { 2.5f, 12.0f }, 4.0f, sidesText);
-    add (id::A_TEETH, "A Teeth", { 0.0f, 1.0f }, 0.0f, pct());
-    add (id::A_ROT,   "A Rotation", { 0.0f, 1.0f }, 0.0f, turns);
-    p.push_back (std::make_unique<AudioParameterInt> (ParameterID { id::A_OCT, 1 }, "A Octave", -3, 3, 0));
-    add (id::A_TUNE,  "A Tune", { -12.0f, 12.0f }, 0.0f, semis);
-    add (id::A_FM,    "A FM from B", { 0.0f, 1.0f }, 0.0f, pct());
-    add (id::A_LEVEL, "A Level", { 0.0f, 1.0f }, 0.8f, pct());
-
-    add (id::B_SIDES, "B Sides", { 2.5f, 12.0f }, 3.0f, sidesText);
-    add (id::B_TEETH, "B Teeth", { 0.0f, 1.0f }, 0.0f, pct());
-    add (id::B_ROT,   "B Rotation", { 0.0f, 1.0f }, 0.0f, turns);
-    p.push_back (std::make_unique<AudioParameterInt> (ParameterID { id::B_OCT, 1 }, "B Octave", -3, 3, 0));
-    add (id::B_TUNE,  "B Tune", { -12.0f, 12.0f }, 0.0f, semis);
-    add (id::B_LEVEL, "B Level", { 0.0f, 1.0f }, 0.0f, pct());
-
-    add (id::NOISE_LEVEL, "Noise Level", { 0.0f, 1.0f }, 0.0f, pct());
-    add (id::NOISE_COLOR, "Noise Color", { -1.0f, 1.0f }, 0.0f, bipct());
-
-    add (id::FLT_CUTOFF, "Cutoff", skewed (20.0f, 20000.0f, 1000.0f), 6000.0f, hertz());
-    add (id::FLT_RESO,   "Resonance", { 0.0f, 1.0f }, 0.15f, pct());
-    add (id::FLT_MORPH,  "Filter Morph", { 0.0f, 1.0f }, 0.0f,
-         withText ([] (float v, int) { return v < 0.17f ? String ("LP") : v < 0.42f ? String ("LP/BP") : v < 0.58f ? String ("BP")
-                                            : v < 0.83f ? String ("BP/HP") : String ("HP"); }));
-    add (id::FLT_DRIVE,  "Drive", { 0.0f, 1.0f }, 0.1f, pct());
-    add (id::FLT_KEY,    "Key Track", { 0.0f, 1.0f }, 0.5f, pct());
-
-    add (id::BODY_MIX,      "Body Mix", { 0.0f, 1.0f }, 0.0f, pct());
-    add (id::BODY_MATERIAL, "Body Material", { 0.0f, 1.0f }, 0.3f,
-         withText ([] (float v, int) { return v < 0.25f ? String ("STRING") : v < 0.5f ? String ("WOOD")
-                                            : v < 0.75f ? String ("BAR") : String ("BELL"); }));
-    add (id::BODY_DECAY,    "Body Decay", { 0.0f, 1.0f }, 0.5f, pct());
-    add (id::BODY_BRIGHT,   "Body Bright", { 0.0f, 1.0f }, 0.5f, pct());
-
-    add (id::FOLD_AMT, "Fold", { 0.0f, 1.0f }, 0.0f, pct());
-    add (id::FOLD_SYM, "Fold Symmetry", { -1.0f, 1.0f }, 0.0f, bipct());
+    // RACK slots: a type selector and eight generic, type-interpreted controls each.
+    for (int slot = 0; slot < numSlots; ++slot)
+    {
+        const int defType = (int) defaultRack[(size_t) slot];
+        p.push_back (std::make_unique<AudioParameterChoice> (ParameterID { slotTypeId (slot), 1 },
+                         "Slot " + String (slot + 1) + " Type", slotTypeNames(), defType));
+        const auto& spec = typeSpec (defType);
+        for (int k = 0; k < paramsPerSlot; ++k)
+        {
+            const float def = k < spec.numParams ? realToNorm (spec.params[(size_t) k], spec.params[(size_t) k].def) : 0.0f;
+            add (slotParamId (slot, k).toRawUTF8(), "Slot " + String (slot + 1) + " Control " + String (k + 1),
+                 { 0.0f, 1.0f }, def, pct());
+        }
+    }
 
     auto envTime = [] { return skewed (0.001f, 10.0f, 0.4f); };
     add (id::ENV1_A, "Amp Attack",  envTime(), 0.005f, seconds());
@@ -103,11 +84,12 @@ AudioProcessorValueTreeState::ParameterLayout createLayout()
     add (id::SPREAD,   "Stereo Spread", { 0.0f, 1.0f }, 0.6f, pct());
 
     add (id::GLIDE,  "Glide", skewed (0.0f, 2.0f, 0.2f), 0.0f, seconds());
+    p.push_back (std::make_unique<AudioParameterChoice> (ParameterID { id::MODE, 1 }, "Voice Mode", voiceModes, 0));
     add (id::VOLUME, "Volume", { -48.0f, 6.0f }, -6.0f, withText ([] (float v, int) { return fmt (v, 1, "dB"); }));
 
     for (int s = 0; s < numSources; ++s)
         for (int d = 0; d < numDests; ++d)
-            add (matrixId (s, d).toRawUTF8(), String (sourceNames[(size_t) s]) + " > " + destNames[(size_t) d],
+            add (matrixId (s, d).toRawUTF8(), String (sourceNames[(size_t) s]) + " > " + destId (d),
                  { -1.0f, 1.0f }, 0.0f, bipct());
 
     return { p.begin(), p.end() };
