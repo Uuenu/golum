@@ -50,6 +50,7 @@ AudioProcessorValueTreeState::ParameterLayout createLayout()
     add (id::A_TUNE,  "A Tune", { -12.0f, 12.0f }, 0.0f, semis);
     add (id::A_FM,    "A FM from B", { 0.0f, 1.0f }, 0.0f, pct());
     add (id::A_LEVEL, "A Level", { 0.0f, 1.0f }, 0.8f, pct());
+    add (id::A_SWARM, "A Swarm", { 0.0f, 1.0f }, 0.0f, pct());
 
     add (id::B_SIDES, "B Sides", { 2.5f, 12.0f }, 3.0f, sidesText);
     add (id::B_TEETH, "B Teeth", { 0.0f, 1.0f }, 0.0f, pct());
@@ -103,6 +104,7 @@ AudioProcessorValueTreeState::ParameterLayout createLayout()
     add (id::SPREAD,   "Stereo Spread", { 0.0f, 1.0f }, 0.6f, pct());
 
     add (id::GLIDE,  "Glide", skewed (0.0f, 2.0f, 0.2f), 0.0f, seconds());
+    p.push_back (std::make_unique<AudioParameterChoice> (ParameterID { id::MODE, 1 }, "Voice Mode", voiceModes, 0));
     add (id::VOLUME, "Volume", { -48.0f, 6.0f }, -6.0f, withText ([] (float v, int) { return fmt (v, 1, "dB"); }));
 
     for (int s = 0; s < numSources; ++s)

@@ -22,7 +22,8 @@ SynthEngine::SynthEngine (AudioProcessorValueTreeState& apvts) : state (apvts)
         id::LFO1_RATE, id::LFO1_SHAPE, id::LFO2_RATE, id::LFO2_SHAPE,
         id::CHAOS_RATE, id::CHAOS_TURB,
         id::DLY_TIME, id::DLY_FB, id::DLY_MIX, id::SPREAD,
-        id::GLIDE, id::VOLUME
+        id::GLIDE, id::VOLUME,
+        id::A_SWARM, id::MODE
     };
     for (int i = 0; i < Snapshot::count; ++i)
     {
@@ -113,6 +114,29 @@ void SynthEngine::noteOn (int note, float velocity)
     for (auto& v : voices)
         if (v.isActive() && v.age >= newest) { newest = v.age; glideFrom = v.pitch; }
 
+    if (isMono())
+    {
+        // note stack, newest last
+        for (int i = 0; i < numHeld; ++i)
+            if (heldNotes[(size_t) i] == note) { std::copy (heldNotes.begin() + i + 1, heldNotes.begin() + numHeld, heldNotes.begin() + i); --numHeld; break; }
+        if (numHeld == (int) heldNotes.size()) { std::copy (heldNotes.begin() + 1, heldNotes.end(), heldNotes.begin()); --numHeld; }
+        heldNotes[(size_t) numHeld++] = note;
+
+        auto& v = voices[0];
+        for (size_t i = 1; i < voices.size(); ++i)
+            if (voices[i].gate) { voices[i].gate = false; voices[i].env1.noteOff(); voices[i].env2.noteOff(); }
+
+        if (v.gate && v.isActive())          // legato: glide, keep envelopes running
+        {
+            v.note = note;
+            v.sustained = false;
+            if (smooth[Snapshot::glide] <= 0.001f) v.pitch = (float) note;
+            return;
+        }
+        startVoice (v, note, velocity, v.isActive() ? v.pitch : glideFrom);
+        return;
+    }
+
     Voice* chosen = nullptr;
     for (auto& v : voices)                                   // retrigger the same note
         if (v.isActive() && v.note == note) { chosen = &v; break; }
@@ -129,7 +153,11 @@ void SynthEngine::noteOn (int note, float velocity)
         }
     }
 
-    auto& v = *chosen;
+    startVoice (*chosen, note, velocity, glideFrom);
+}
+
+void SynthEngine::startVoice (Voice& v, int note, float velocity, float glideFrom)
+{
     const bool wasActive = v.isActive();
     v.note = note;
     v.velocity = velocity;
@@ -142,6 +170,8 @@ void SynthEngine::noteOn (int note, float velocity)
     {
         v.oscA.reset (0.0);
         v.oscB.reset (0.25);
+        v.swarmUp.reset (0.37);
+        v.swarmDown.reset (0.71);
         for (auto& f : v.filter) f.reset();
         for (auto& b : v.body) b.reset();
         v.gainSmoothed = 0.0f;
@@ -152,6 +182,19 @@ void SynthEngine::noteOn (int note, float velocity)
 
 void SynthEngine::noteOff (int note)
 {
+    if (isMono() && numHeld > 0)
+    {
+        for (int i = 0; i < numHeld; ++i)
+            if (heldNotes[(size_t) i] == note) { std::copy (heldNotes.begin() + i + 1, heldNotes.begin() + numHeld, heldNotes.begin() + i); --numHeld; break; }
+        auto& v = voices[0];
+        if (v.gate && v.note == note && numHeld > 0)
+        {
+            v.note = heldNotes[(size_t) numHeld - 1];         // fall back to the previous held note
+            if (smooth[Snapshot::glide] <= 0.001f) v.pitch = (float) v.note;
+            return;
+        }
+    }
+
     for (auto& v : voices)
         if (v.note == note && v.gate)
         {
@@ -227,6 +270,7 @@ void SynthEngine::renderOversampled (float* left, float* right, int numSamples)
         smooth.v[Snapshot::bOct] = target.v[Snapshot::bOct];
         smooth.v[Snapshot::lfo1Shape] = target.v[Snapshot::lfo1Shape];
         smooth.v[Snapshot::lfo2Shape] = target.v[Snapshot::lfo2Shape];
+        smooth.v[Snapshot::mode] = target.v[Snapshot::mode];
         for (size_t i = 0; i < smooth.matrix.size(); ++i)
             smooth.matrix[i] += (target.matrix[i] - smooth.matrix[i]) * k;
 
@@ -298,6 +342,14 @@ void SynthEngine::renderVoiceBlock (Voice& v, float* left, float* right, int n, 
     const float fm  = dsp::clamp (p[S::aFm] + mod[dstFm], 0.0f, 1.0f);
     const float fmDepth = fm * fm * 4.0f;
 
+    const float swarm      = p[S::aSwarm];
+    const bool  swarmOn    = swarm > 0.001f;
+    const float swarmCents = 4.0f + 42.0f * swarm * swarm;
+    const double swarmUpRatio   = std::exp2 ((double) swarmCents / 1200.0);
+    const double swarmDownRatio = 1.0 / swarmUpRatio;
+    const float swarmSide  = swarmOn ? std::min (1.0f, swarm * 3.0f) : 0.0f;
+    const float swarmNorm  = 1.0f / (1.0f + 0.9f * swarmSide);
+
     const float levelA = p[S::aLevel], levelB = p[S::bLevel], noise = p[S::noiseLevel] * 0.7f;
     const float color  = p[S::noiseColor];
     const float spread = p[S::spread];
@@ -348,8 +400,19 @@ void SynthEngine::renderVoiceBlock (Voice& v, float* left, float* right, int n, 
         v.oscA.tick (incA * (1.0 + (double) (fmDepth * bx)), sidesA, p[S::aTeeth], rcA, rsA, ax, ay);
 
         float in[2];
-        in[0] = levelA * ax + levelB * bx;
-        in[1] = levelA * dsp::lerp (ax, ay, spread) + levelB * dsp::lerp (bx, by, spread);
+        float aL = ax, aR = dsp::lerp (ax, ay, spread);
+        if (swarmOn)
+        {
+            const double fmInc = incA * (1.0 + (double) (fmDepth * bx));
+            float ux, uy, dx, dy;
+            v.swarmUp.tick   (fmInc * swarmUpRatio,   sidesA, p[S::aTeeth], rcA, rsA, ux, uy);
+            v.swarmDown.tick (fmInc * swarmDownRatio, sidesA, p[S::aTeeth], rcA, rsA, dx, dy);
+            const float mid = 0.5f * (ux + dx);
+            aL = swarmNorm * (aL + swarmSide * dsp::lerp (mid, ux, spread));
+            aR = swarmNorm * (aR + swarmSide * dsp::lerp (mid, dy, spread));
+        }
+        in[0] = levelA * aL + levelB * bx;
+        in[1] = levelA * aR + levelB * dsp::lerp (bx, by, spread);
 
         if (noise > 0.0f)
         {

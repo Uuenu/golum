@@ -23,6 +23,7 @@ struct Snapshot
         chaosRate, chaosTurb,
         dlyTime, dlyFb, dlyMix, spread,
         glide, volume,
+        aSwarm, mode,
         count
     };
     std::array<float, count> v {};
@@ -58,7 +59,7 @@ private:
         uint64_t age = 0;
 
         dsp::Adsr env1, env2;
-        dsp::OrbitOsc oscA, oscB;
+        dsp::OrbitOsc oscA, oscB, swarmUp, swarmDown;
         std::array<dsp::Svf, 2> filter;
         std::array<dsp::ModalBody, 2> body;
         std::array<float, 2> noiseLp {};
@@ -70,6 +71,8 @@ private:
     void readParameters (Snapshot& target) const;
     void handleMidi (const juce::MidiMessage&);
     void noteOn (int note, float velocity);
+    void startVoice (Voice&, int note, float velocity, float glideFrom);
+    bool isMono() const noexcept { return target[Snapshot::mode] > 0.5f; }
     void noteOff (int note);
     void renderOversampled (float* left, float* right, int numSamples);
     void renderVoiceBlock (Voice&, float* left, float* right, int numSamples, const std::array<float, numSources>& globals);
@@ -85,6 +88,8 @@ private:
     std::array<Voice, numVoices> voices;
     uint64_t voiceCounter = 0;
     bool  sustainPedal = false;
+    std::array<int, 16> heldNotes {};   // mono-mode note stack
+    int   numHeld = 0;
     float pitchBend = 0.0f, modWheel = 0.0f;
 
     dsp::Lfo lfo1, lfo2;

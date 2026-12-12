@@ -165,6 +165,12 @@ void Header::paint (Graphics& g)
     const int program = proc.getCurrentProgram();
     g.setFont (font (10.0f, true, 0.12f));
     g.drawText (String (program + 1).paddedLeft ('0', 2), inner.reduced (10.0f, 0.0f), Justification::centredLeft);
+    if (isPositiveAndBelow (program, (int) golum::factoryPresets().size()))
+    {
+        g.setColour (grey);
+        g.drawText (golum::factoryPresets()[(size_t) program].pack, inner.reduced (10.0f, 0.0f), Justification::centredRight);
+        g.setColour (ink);
+    }
     g.setFont (font (17.0f, true, 0.12f));
     g.drawText (proc.getProgramName (program), inner, Justification::centred);
 
@@ -193,8 +199,17 @@ void Header::mouseDown (const MouseEvent& e)
     if (x > pa.getWidth() - 42)     { step (+1); return; }
 
     PopupMenu menu;
-    for (int i = 0; i < proc.getNumPrograms(); ++i)
+    String section;
+    const auto& presets = golum::factoryPresets();
+    for (int i = 0; i < (int) presets.size(); ++i)
+    {
+        if (presets[(size_t) i].pack != section)
+        {
+            section = presets[(size_t) i].pack;
+            menu.addSectionHeader (section);
+        }
         menu.addItem (i + 1, String (i + 1).paddedLeft ('0', 2) + "   " + proc.getProgramName (i), true, i == proc.getCurrentProgram());
+    }
     menu.showMenuAsync (PopupMenu::Options().withTargetComponent (this).withTargetScreenArea (localAreaToGlobal (pa)),
                         [safe = Component::SafePointer<Header> (this)] (int result)
                         {
@@ -239,7 +254,7 @@ Canvas::Canvas (GolumProcessor& p)
 
     row1.add (new Module (s, "01", "ORBIT A", Icon::disc, 4,
         { C { id::A_SIDES, "SIDES" }, C { id::A_TEETH, "TEETH" }, C { id::A_ROT, "ROTATE" }, C { id::A_FM, "FM \xe2\x86\x90 B" },
-          C { id::A_OCT, "OCTAVE" }, C { id::A_TUNE, "TUNE" }, C { id::A_LEVEL, "LEVEL" } }));
+          C { id::A_OCT, "OCTAVE" }, C { id::A_TUNE, "TUNE" }, C { id::A_LEVEL, "LEVEL" }, C { id::A_SWARM, "SWARM" } }));
     row1.add (new Module (s, "02", "ORBIT B", Icon::ring, 3,
         { C { id::B_SIDES, "SIDES" }, C { id::B_TEETH, "TEETH" }, C { id::B_ROT, "ROTATE" },
           C { id::B_OCT, "OCTAVE" }, C { id::B_TUNE, "TUNE" }, C { id::B_LEVEL, "LEVEL" } }));
@@ -265,8 +280,8 @@ Canvas::Canvas (GolumProcessor& p)
         { C { id::CHAOS_RATE, "RATE" }, C { id::CHAOS_TURB, "TURB" } }));
     row2.add (new Module (s, "12", "SPACE", Icon::hollowSquare, 2,
         { C { id::DLY_TIME, "TIME" }, C { id::DLY_FB, "FEEDBK" }, C { id::DLY_MIX, "MIX" }, C { id::SPREAD, "SPREAD" } }));
-    row2.add (new Module (s, "13", "MASTER", Icon::bar, 1,
-        { C { id::GLIDE, "GLIDE" }, C { id::VOLUME, "VOLUME" } }));
+    row2.add (new Module (s, "13", "MASTER", Icon::bar, 2,
+        { C { id::GLIDE, "GLIDE" }, C { id::MODE, "MODE" }, C { id::VOLUME, "VOLUME" } }));
 
     for (auto* m : row1) addAndMakeVisible (m);
     for (auto* m : row2) addAndMakeVisible (m);

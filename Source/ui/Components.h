@@ -127,7 +127,7 @@ public:
             for (int d = 0; d < numDests; ++d)
                 params[(size_t) (s * numDests + d)] = state.getParameter (matrixId (s, d));
         startTimerHz (24);
-        setTooltip ("Click to place a pin. Drag up/down for depth. Alt-click flips sign. Double-click removes.");
+        setTooltip ("Click to place a pin. Drag up/down for depth. Alt-click flips sign. Double-click removes. RANDOM rolls a new patch.");
     }
 
     void paint (juce::Graphics& g) override
@@ -145,6 +145,18 @@ public:
         g.setFont (font (13.0f, true, 0.14f));
         g.drawText ("PATCH FIELD", header.reduced (36.0f, 0.0f), Justification::centredLeft);
         drawIcon (g, Icon::grain, header.removeFromRight (22.0f).withSizeKeepingCentre (14.0f, 14.0f), paper);
+
+        for (auto [area, label] : { std::pair { randomButton(), "RANDOM" }, std::pair { clearButton(), "CLEAR" } })
+        {
+            const bool hot = area.contains (mousePos);
+            g.setColour (hot ? paper : ink);
+            g.fillRect (area);
+            g.setColour (paper);
+            g.drawRect (area, 1.5f);
+            g.setColour (hot ? ink : paper);
+            g.setFont (font (10.0f, true, 0.12f));
+            g.drawText (label, area, Justification::centred);
+        }
 
         const auto grid = gridArea();
         const float cw = cellWidth(), ch = cellHeight();
@@ -224,11 +236,33 @@ public:
         g.drawRect (getLocalBounds(), 2);
     }
 
-    void mouseMove (const juce::MouseEvent& e) override { setHover (cellAt (e.position)); }
-    void mouseExit (const juce::MouseEvent&) override   { setHover ({ -1, -1 }); }
+    void mouseMove (const juce::MouseEvent& e) override { mousePos = e.position; setHover (cellAt (e.position)); repaint (0, 0, getWidth(), 28); }
+    void mouseExit (const juce::MouseEvent&) override   { mousePos = { -100.0f, -100.0f }; setHover ({ -1, -1 }); repaint(); }
+
+    // A musical random patch: a few pins, gentle on pitch, never all-out chaos.
+    void randomise()
+    {
+        auto& rnd = juce::Random::getSystemRandom();
+        std::array<float, numSources * numDests> next {};
+        const int count = 3 + rnd.nextInt (4);
+        for (int i = 0; i < count; ++i)
+        {
+            const int s = rnd.nextInt (numSources), d = rnd.nextInt (numDests);
+            const bool pitch = d == dstAPitch || d == dstBPitch;
+            float depth = 0.15f + 0.6f * rnd.nextFloat();
+            if (pitch) depth *= (s == srcLfo1 || s == srcLfo2 || s == srcChaos || s == srcWheel) ? 0.06f : 0.5f;
+            if (d == dstLevel) depth *= 0.5f;
+            next[(size_t) (s * numDests + d)] = rnd.nextBool() ? depth : -depth;
+        }
+        applyAll (next);
+    }
+
+    void clearAll() { applyAll ({}); }
 
     void mouseDown (const juce::MouseEvent& e) override
     {
+        if (randomButton().contains (e.position)) { randomise(); return; }
+        if (clearButton().contains (e.position))  { clearAll();  return; }
         active = cellAt (e.position);
         setHover (active);
         if (active.x < 0) return;
@@ -267,6 +301,25 @@ public:
 private:
     static constexpr int labelX = 8;
 
+    juce::Rectangle<float> randomButton() const { return { (float) getWidth() - 110.0f - 64.0f, 5.0f, 64.0f, 18.0f }; }
+    juce::Rectangle<float> clearButton()  const { return juce::Rectangle<float> ((float) getWidth() - 106.0f, 5.0f, 64.0f, 18.0f); }
+
+    void applyAll (const std::array<float, numSources * numDests>& values)
+    {
+        for (size_t i = 0; i < params.size(); ++i)
+        {
+            auto* p = params[i];
+            const float norm = p->convertTo0to1 (values[i]);
+            if (! juce::approximatelyEqual (p->getValue(), norm))
+            {
+                p->beginChangeGesture();
+                p->setValueNotifyingHost (norm);
+                p->endChangeGesture();
+            }
+        }
+        repaint();
+    }
+
     juce::Rectangle<float> gridArea() const
     {
         auto r = getLocalBounds().toFloat().reduced (8.0f);
@@ -302,5 +355,6 @@ private:
     std::array<juce::RangedAudioParameter*, numSources * numDests> params {};
     juce::Point<int> hover { -1, -1 }, active { -1, -1 };
     float dragStart = 0.0f, lastSum = -1.0f;
+    juce::Point<float> mousePos { -100.0f, -100.0f };
 };
 } // namespace golum::ui
