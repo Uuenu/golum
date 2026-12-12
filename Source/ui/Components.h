@@ -1,0 +1,306 @@
+#pragma once
+
+#include <juce_audio_processors/juce_audio_processors.h>
+#include "Style.h"
+#include "../Params.h"
+
+namespace golum::ui
+{
+// ── Knob: rotary + caption that turns into the value while touched ───────────
+class Knob final : public juce::Component
+{
+public:
+    Knob (juce::AudioProcessorValueTreeState& state, const juce::String& paramId, const char* caption)
+        : name (juce::String::fromUTF8 (caption))
+    {
+        slider.setSliderStyle (juce::Slider::RotaryHorizontalVerticalDrag);
+        slider.setTextBoxStyle (juce::Slider::NoTextBox, false, 0, 0);
+        slider.setRotaryParameters (juce::MathConstants<float>::pi * 1.2f, juce::MathConstants<float>::pi * 2.8f, true);
+        slider.setMouseDragSensitivity (220);
+        slider.setVelocityBasedMode (false);
+        slider.onValueChange = [this] { repaint(); };
+        slider.onDragStart   = [this] { repaint(); };
+        slider.onDragEnd     = [this] { repaint(); };
+        addAndMakeVisible (slider);
+        attachment = std::make_unique<juce::AudioProcessorValueTreeState::SliderAttachment> (state, paramId, slider);
+
+        if (auto* p = state.getParameter (paramId))
+        {
+            slider.setDoubleClickReturnValue (true, p->convertFrom0to1 (p->getDefaultValue()));
+            slider.setTooltip (p->getName (64));
+        }
+        slider.addMouseListener (this, false);
+    }
+
+    void mouseEnter (const juce::MouseEvent&) override { repaint(); }
+    void mouseExit  (const juce::MouseEvent&) override { repaint(); }
+
+    void paint (juce::Graphics& g) override
+    {
+        const bool showValue = slider.isMouseOverOrDragging();
+        g.setColour (ink);
+        g.setFont (font (showValue ? 11.0f : 10.5f, showValue));
+        g.drawFittedText (showValue ? slider.getTextFromValue (slider.getValue()) : name,
+                          getLocalBounds().removeFromBottom (16), juce::Justification::centred, 1);
+    }
+
+    void resized() override
+    {
+        auto r = getLocalBounds();
+        r.removeFromBottom (18);
+        const int size = juce::jmin (r.getWidth(), r.getHeight(), 54);
+        slider.setBounds (r.withSizeKeepingCentre (size, size));
+    }
+
+private:
+    juce::String name;
+    juce::Slider slider;
+    std::unique_ptr<juce::AudioProcessorValueTreeState::SliderAttachment> attachment;
+};
+
+// ── Module: numbered panel with a black header band and a geometric glyph ───
+class Module final : public juce::Component
+{
+public:
+    struct Control { const char* paramId; const char* caption; };
+
+    Module (juce::AudioProcessorValueTreeState& state, juce::String number, juce::String title, Icon glyph,
+            int columns, std::initializer_list<Control> controls)
+        : num (std::move (number)), name (std::move (title)), icon (glyph), cols (columns)
+    {
+        for (const auto& c : controls)
+            addAndMakeVisible (knobs.add (new Knob (state, c.paramId, c.caption)));
+    }
+
+    int getColumns() const noexcept { return cols; }
+
+    void paint (juce::Graphics& g) override
+    {
+        auto r = getLocalBounds().toFloat();
+        g.setColour (white);
+        g.fillRect (r);
+
+        auto header = r.removeFromTop ((float) headerHeight);
+        g.setColour (ink);
+        g.fillRect (header);
+
+        auto h = header.reduced (8.0f, 0.0f);
+        g.setColour (paper);
+        g.setFont (font (11.0f, true));
+        g.drawText (num, h.removeFromLeft (20.0f), juce::Justification::centredLeft);
+        drawIcon (g, icon, h.removeFromRight (14.0f).withSizeKeepingCentre (14.0f, 14.0f), paper);
+        g.setColour (paper);
+        g.setFont (font (13.0f, true, 0.14f));
+        g.drawText (name, h, juce::Justification::centredLeft);
+
+        g.setColour (ink);
+        g.drawRect (getLocalBounds(), 2);
+    }
+
+    void resized() override
+    {
+        auto r = getLocalBounds().reduced (4);
+        r.removeFromTop (headerHeight);
+        r.removeFromTop (4);
+        const int rows = (knobs.size() + cols - 1) / cols;
+        const int cellW = r.getWidth() / cols;
+        const int cellH = r.getHeight() / juce::jmax (1, rows);
+        for (int i = 0; i < knobs.size(); ++i)
+            knobs[i]->setBounds (r.getX() + (i % cols) * cellW, r.getY() + (i / cols) * cellH, cellW, cellH);
+    }
+
+private:
+    static constexpr int headerHeight = 28;
+    juce::String num, name;
+    Icon icon;
+    int cols;
+    juce::OwnedArray<Knob> knobs;
+};
+
+// ── Pin field: the modulation matrix, drawn as an EMS-style pin board ────────
+class PinField final : public juce::Component, public juce::SettableTooltipClient, private juce::Timer
+{
+public:
+    explicit PinField (juce::AudioProcessorValueTreeState& state)
+    {
+        for (int s = 0; s < numSources; ++s)
+            for (int d = 0; d < numDests; ++d)
+                params[(size_t) (s * numDests + d)] = state.getParameter (matrixId (s, d));
+        startTimerHz (24);
+        setTooltip ("Click to place a pin. Drag up/down for depth. Alt-click flips sign. Double-click removes.");
+    }
+
+    void paint (juce::Graphics& g) override
+    {
+        using namespace juce;
+        g.setColour (white);
+        g.fillRect (getLocalBounds());
+
+        auto header = getLocalBounds().removeFromTop (28).toFloat();
+        g.setColour (ink);
+        g.fillRect (header);
+        g.setColour (paper);
+        g.setFont (font (11.0f, true));
+        g.drawText ("15", header.reduced (8.0f, 0.0f), Justification::centredLeft);
+        g.setFont (font (13.0f, true, 0.14f));
+        g.drawText ("PATCH FIELD", header.reduced (36.0f, 0.0f), Justification::centredLeft);
+        drawIcon (g, Icon::grain, header.removeFromRight (22.0f).withSizeKeepingCentre (14.0f, 14.0f), paper);
+
+        const auto grid = gridArea();
+        const float cw = cellWidth(), ch = cellHeight();
+
+        // Column labels
+        g.setFont (font (9.5f, true, 0.02f));
+        for (int d = 0; d < numDests; ++d)
+        {
+            const auto col = Rectangle<float> (grid.getX() + (float) d * cw, grid.getY() - 18.0f, cw, 16.0f);
+            const bool hot = hover.y == d;
+            if (hot) { g.setColour (ink); g.fillRect (col); }
+            g.setColour (hot ? paper : ink);
+            g.drawText (CharPointer_UTF8 (destShort[(size_t) d]), col, Justification::centred);
+        }
+        // Row labels
+        for (int s = 0; s < numSources; ++s)
+        {
+            const auto row = Rectangle<float> ((float) labelX, grid.getY() + (float) s * ch, grid.getX() - (float) labelX - 4.0f, ch);
+            const bool hot = hover.x == s;
+            if (hot) { g.setColour (ink); g.fillRect (row); }
+            g.setColour (hot ? paper : ink);
+            g.setFont (font (10.0f, true));
+            g.drawText (sourceNames[(size_t) s], row.reduced (4.0f, 0.0f), Justification::centredLeft);
+        }
+
+        // Grid lines
+        g.setColour (faint);
+        for (int s = 0; s <= numSources; ++s)
+            g.drawHorizontalLine ((int) (grid.getY() + (float) s * ch), grid.getX(), grid.getRight());
+        for (int d = 0; d <= numDests; ++d)
+            g.drawVerticalLine ((int) (grid.getX() + (float) d * cw), grid.getY(), grid.getBottom());
+        g.setColour (grey);
+        for (int d : { 3, 6, 9 })
+            g.drawVerticalLine ((int) (grid.getX() + (float) d * cw), grid.getY(), grid.getBottom());
+
+        // Pins
+        for (int s = 0; s < numSources; ++s)
+            for (int d = 0; d < numDests; ++d)
+            {
+                const auto cell = Rectangle<float> (grid.getX() + (float) d * cw, grid.getY() + (float) s * ch, cw, ch);
+                const float v = valueAt (s, d);
+                const bool hot = hover == Point<int> (s, d);
+                if (std::abs (v) < 0.005f)
+                {
+                    g.setColour (hot ? ink : grey);
+                    g.fillEllipse (cell.withSizeKeepingCentre (hot ? 5.0f : 2.5f, hot ? 5.0f : 2.5f));
+                    continue;
+                }
+                const float maxD = jmin (cw, ch) - 4.0f;
+                const float dia  = jmax (5.0f, maxD * std::sqrt (std::abs (v)));
+                const auto  pin  = cell.withSizeKeepingCentre (dia, dia);
+                g.setColour (ink);
+                if (v > 0.0f)
+                    g.fillEllipse (pin);
+                else
+                    g.drawEllipse (pin.reduced (1.0f), 2.2f);
+            }
+
+        // Read-out
+        auto foot = Rectangle<float> (grid.getX(), grid.getBottom() + 4.0f, grid.getWidth(), 16.0f);
+        g.setColour (ink);
+        g.setFont (font (10.5f, true));
+        if (hover.x >= 0)
+        {
+            const int amount = roundToInt (valueAt (hover.x, hover.y) * 100.0f);
+            g.drawText (String (sourceNames[(size_t) hover.x]) + String (CharPointer_UTF8 ("  \xe2\x86\x92  ")) + destNames[(size_t) hover.y]
+                            + "   " + (amount > 0 ? "+" : "") + String (amount),
+                        foot, Justification::centredLeft);
+        }
+        else
+        {
+            g.setColour (grey);
+            g.drawText (String::fromUTF8 ("CLICK  \xc2\xb7  DRAG  \xc2\xb7  ALT FLIPS  \xc2\xb7  DOUBLE-CLICK CLEARS"), foot, Justification::centredLeft);
+        }
+
+        g.setColour (ink);
+        g.drawRect (getLocalBounds(), 2);
+    }
+
+    void mouseMove (const juce::MouseEvent& e) override { setHover (cellAt (e.position)); }
+    void mouseExit (const juce::MouseEvent&) override   { setHover ({ -1, -1 }); }
+
+    void mouseDown (const juce::MouseEvent& e) override
+    {
+        active = cellAt (e.position);
+        setHover (active);
+        if (active.x < 0) return;
+        auto* p = param (active.x, active.y);
+        p->beginChangeGesture();
+        float v = valueAt (active.x, active.y);
+        if (e.mods.isAltDown() || e.mods.isPopupMenu())  v = -v;
+        else if (std::abs (v) < 0.005f)                  v = 0.5f;
+        set (*p, v);
+        dragStart = v;
+    }
+
+    void mouseDrag (const juce::MouseEvent& e) override
+    {
+        if (active.x < 0) return;
+        const float v = juce::jlimit (-1.0f, 1.0f, dragStart - (float) e.getDistanceFromDragStartY() / 90.0f);
+        set (*param (active.x, active.y), std::abs (v) < 0.02f ? 0.0f : v);
+    }
+
+    void mouseUp (const juce::MouseEvent&) override
+    {
+        if (active.x >= 0) param (active.x, active.y)->endChangeGesture();
+        active = { -1, -1 };
+    }
+
+    void mouseDoubleClick (const juce::MouseEvent& e) override
+    {
+        const auto c = cellAt (e.position);
+        if (c.x < 0) return;
+        auto* p = param (c.x, c.y);
+        p->beginChangeGesture();
+        set (*p, 0.0f);
+        p->endChangeGesture();
+    }
+
+private:
+    static constexpr int labelX = 8;
+
+    juce::Rectangle<float> gridArea() const
+    {
+        auto r = getLocalBounds().toFloat().reduced (8.0f);
+        r.removeFromTop (28.0f + 22.0f);
+        r.removeFromBottom (20.0f);
+        r.removeFromLeft (52.0f);
+        return r;
+    }
+    float cellWidth()  const { return gridArea().getWidth()  / (float) numDests; }
+    float cellHeight() const { return gridArea().getHeight() / (float) numSources; }
+
+    juce::Point<int> cellAt (juce::Point<float> p) const
+    {
+        const auto grid = gridArea();
+        if (! grid.contains (p)) return { -1, -1 };
+        return { juce::jlimit (0, numSources - 1, (int) ((p.y - grid.getY()) / cellHeight())),
+                 juce::jlimit (0, numDests - 1,   (int) ((p.x - grid.getX()) / cellWidth())) };
+    }
+
+    juce::RangedAudioParameter* param (int s, int d) const { return params[(size_t) (s * numDests + d)]; }
+    float valueAt (int s, int d) const { auto* p = param (s, d); return p->convertFrom0to1 (p->getValue()); }
+    void  set (juce::RangedAudioParameter& p, float v) { p.setValueNotifyingHost (p.convertTo0to1 (v)); repaint(); }
+
+    void setHover (juce::Point<int> c) { if (c != hover) { hover = c; repaint(); } }
+
+    void timerCallback() override
+    {
+        float sum = 0.0f;
+        for (auto* p : params) sum += p->getValue() * 1.618f + sum * 0.001f;
+        if (! juce::exactlyEqual (sum, lastSum)) { lastSum = sum; repaint(); }
+    }
+
+    std::array<juce::RangedAudioParameter*, numSources * numDests> params {};
+    juce::Point<int> hover { -1, -1 }, active { -1, -1 };
+    float dragStart = 0.0f, lastSum = -1.0f;
+};
+} // namespace golum::ui
