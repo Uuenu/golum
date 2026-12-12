@@ -3,6 +3,7 @@
 #include <juce_audio_formats/juce_audio_formats.h>
 #include "PluginProcessor.h"
 #include "PluginEditor.h"
+#include "Presets.h"
 
 int main (int argc, char** argv)
 {
@@ -19,9 +20,20 @@ int main (int argc, char** argv)
     proc.setPlayConfigDetails (0, 2, sr, block);
     proc.prepareToPlay (sr, block);
 
-    for (int prog = 0; prog < proc.getNumPrograms(); ++prog)
+    // Extra: a custom rack in native preset form — ORBIT · COMB · FILTER · DRIVE · empty · ORBIT
+    const golum::Preset rackTest { "RACK TEST", {
+        { "S2_TYPE", 7.0f }, { "S4_TYPE", 6.0f }, { "S5_TYPE", 0.0f }, { "S6_TYPE", 1.0f },
+        { "S1_P7", 0.8f }, { "S1_P1", 5.0f },
+        { "S2_P1", 12.0f }, { "S2_P2", 0.85f }, { "S2_P4", 0.6f },
+        { "S4_P1", 0.7f }, { "S4_P2", -0.3f }, { "S4_P3", 0.3f },
+        { "S6_P1", 3.0f }, { "S6_P5", -1.0f }, { "S6_P7", 0.5f }, { "S6_P3", 0.4f },
+        { "M_ENV2_S3A", 0.4f }, { "M_LFO1_S2A", 0.05f } } };
+
+    const int numRenders = proc.getNumPrograms() + 1;
+    for (int prog = 0; prog < numRenders; ++prog)
     {
-        proc.setCurrentProgram (prog);
+        if (prog < proc.getNumPrograms()) proc.setCurrentProgram (prog);
+        else golum::applyPreset (rackTest, proc.state);
         proc.getEngine().reset();
 
         juce::AudioBuffer<float> out (2, totalSamples), buf (2, block);
@@ -57,7 +69,7 @@ int main (int argc, char** argv)
             }
         }
         const double rms = std::sqrt (sumSq / (2.0 * totalSamples));
-        const auto name = proc.getProgramName (prog);
+        const auto name = prog < proc.getNumPrograms() ? proc.getProgramName (prog) : rackTest.name;
         std::printf ("%-14s peak %.3f  rms %.4f  %s\n", name.toRawUTF8(), peak, rms, bad ? "NaN/INF!" : "ok");
         if (bad || peak < 0.01) ++failures;
 
@@ -70,7 +82,7 @@ int main (int argc, char** argv)
     }
 
     // UI snapshot, with a couple of notes held so the scope shows something.
-    proc.setCurrentProgram (3);
+    golum::applyPreset (rackTest, proc.state);
     {
         juce::MidiBuffer midi; midi.addEvent (juce::MidiMessage::noteOn (1, 57, (juce::uint8) 100), 0);
         juce::AudioBuffer<float> b (2, block);
